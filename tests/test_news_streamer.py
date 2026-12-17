@@ -351,6 +351,19 @@ class ManualTvs(unittest.TestCase):
         ns.remove_manual_tv("192.168.1.20")
         self.assertEqual(ns.manual_tv_ips(), ["10.0.0.5"])
 
+    def test_tv_info_untrusted_reply(self):
+        old = ns.http_get
+        try:
+            for reply in (b'{"name": 5, "detail": []}', b'{"name": ["x"], "detail": {"model_name": 3}}',
+                          b'[1]', b'not json', b'{"name": "", "detail": null}'):
+                ns.http_get = lambda *a, _r=reply, **k: (_r, "")
+                t = ns.tv_info("10.0.0.9")
+                self.assertEqual((t["name"], t["model"]), ("10.0.0.9", ""))
+            ns.http_get = lambda *a, **k: (b'{"name": "Den", "detail": {"model_name": "X"}}', "")
+            self.assertEqual(ns.tv_info("10.0.0.9")["name"], "Den")
+        finally:
+            ns.http_get = old
+
     def test_bad_ip(self):
         for bad in ("", "tv.local", "1.2.3", "999.1.1.1"):
             with self.assertRaises(ValueError):

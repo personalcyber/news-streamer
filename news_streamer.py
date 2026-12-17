@@ -56,7 +56,7 @@ SKIP_SLUGS = {
 
 
 # --------------------------------------------------------------- http helpers
-def http_get(url, referer=None, timeout=20):
+def http_get(url, referer=None, timeout=20, max_bytes=None):
     headers = {"User-Agent": UA, "Accept": "*/*"}
     if referer:
         headers["Referer"] = referer
@@ -66,7 +66,7 @@ def http_get(url, referer=None, timeout=20):
         raise ValueError("only http(s) URLs are fetched")
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(), r.headers.get("Content-Type", "")
+        return r.read(max_bytes), r.headers.get("Content-Type", "")
 
 
 # ------------------------------------------------------------------- scraper
@@ -1071,10 +1071,14 @@ def tv_info(ip):
     """Name and model of a Cast device at ip, asked directly (no mDNS needed)."""
     name, model = ip, ""
     try:
-        body, _ = http_get(f"http://{ip}:8008/setup/eureka_info?options=detail", timeout=3)
+        body, _ = http_get(f"http://{ip}:8008/setup/eureka_info?options=detail",
+                           timeout=3, max_bytes=65536)
         j = json.loads(body)
-        name = j.get("name") or ip
-        model = (j.get("detail") or {}).get("model_name", "")
+        n = j.get("name")
+        name = n[:80] if isinstance(n, str) and n.strip() else ip
+        d = j.get("detail")
+        m = d.get("model_name") if isinstance(d, dict) else ""
+        model = m[:80] if isinstance(m, str) else ""
     except Exception:
         pass
     return {"name": name, "ip": ip, "port": 8009, "model": model, "video": True, "manual": True}
