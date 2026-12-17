@@ -8,6 +8,8 @@ Cast live news channels from livenewsmag.com to a Google TV / Chromecast, browse
     ./news_streamer.py stop --tv Den
     ./news_streamer.py serve               # web UI on http://<this-pc>:8787/
 
+![News Streamer web UI: On air cards and the timeline guide](docs/screenshot.png)
+
 ## Web UI (`serve`)
 
 - **On air**: a card per castable channel (current show, time left, what is next) with Cast and Record buttons, then a scrollable timeline guide. Select any program to cast that channel live.
