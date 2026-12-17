@@ -74,6 +74,7 @@ Scrapes the channel page for its HLS (`.m3u8`) URL, serves it through a local pr
 
 ## Notes
 
+- Requests are accepted only when the `Host` header is an IP, `localhost` or a plain LAN name (single label, `.local`, `.lan`, `.home.arpa`). To reach it by a public-looking DNS name, set `NEWS_STREAMER_ALLOWED_HOSTS=name1,name2`. The stream proxy refuses upstream addresses on private networks.
 - Keep the server on a trusted LAN. Stream URLs are signed per run, and state-changing requests must come from the page's own origin, but there is no login.
 - PC and TV must be on the same network. Fedora firewall may block the TV: `sudo firewall-cmd --add-port=8787/tcp`.
 - Iframe-only channels (e.g. BBC via FilmOn) have no extractable stream and are marked `--`.
