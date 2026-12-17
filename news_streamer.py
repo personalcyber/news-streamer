@@ -10,6 +10,9 @@ Pure Python stdlib. No install: run ./news_streamer.py
   ./news_streamer.py serve               web UI at http://<this-pc>:8787/
 """
 import argparse
+import hashlib
+import hmac
+import secrets
 import concurrent.futures
 import datetime
 import html
@@ -59,6 +62,8 @@ def http_get(url, referer=None, timeout=20):
         headers["Referer"] = referer
         p = urllib.parse.urlparse(referer)
         headers["Origin"] = f"{p.scheme}://{p.netloc}"
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        raise ValueError("only http(s) URLs are fetched")
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read(), r.headers.get("Content-Type", "")
@@ -675,8 +680,7 @@ class Sessions:
         if not found:
             raise RuntimeError("no direct HLS stream on that page (iframe-only channel)")
         with self.lock:
-            self.n += 1
-            sid = str(self.n)
+            sid = secrets.token_urlsafe(9)
             self.data[sid] = {"page": page_url, "root": found[0], "ref": found[1]}
         return sid
 
@@ -693,10 +697,18 @@ class Sessions:
         return s
 
 
+_SIGN_KEY = secrets.token_bytes(32)  # per run: only URLs this server wrote can be proxied
+
+
+def sign_url(sid, url):
+    return hmac.new(_SIGN_KEY, f"{sid}\n{url}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
 def rewrite_playlist(text, base_url, sid):
     def prox(u):
         full = urllib.parse.urljoin(base_url, u)
-        return f"/s/{sid}/p?u=" + urllib.parse.quote(full, safe="")
+        return (f"/s/{sid}/p?u=" + urllib.parse.quote(full, safe="")
+                + "&sig=" + sign_url(sid, full))
     out = []
     for line in text.splitlines():
         if not line.strip():
@@ -891,8 +903,10 @@ class CastClient:
 
 # ---------------------------------------------------------------- discovery
 def _dns_name(buf, i):
-    labels, jumped, end = [], False, i
+    labels, jumped, end, hops = [], False, i, 0
     while True:
+        if i >= len(buf):
+            raise ValueError("dns name runs past the packet")
         ln = buf[i]
         if ln == 0:
             i += 1
@@ -902,6 +916,9 @@ def _dns_name(buf, i):
             if not jumped:
                 end = i + 2
             jumped = True
+            hops += 1
+            if hops > 16 or ptr >= i:  # pointers must go backwards: no loops
+                raise ValueError("bad dns compression pointer")
             i = ptr
             continue
         labels.append(buf[i + 1:i + 1 + ln].decode("utf-8", "replace"))
@@ -2385,7 +2402,7 @@ def make_handler(app):
         def log_message(self, *a):
             pass
 
-        def _send(self, code, body, ctype="application/json"):
+        def _send(self, code, body, ctype="application/json", cors=False):
             if isinstance(body, (dict, list)):
                 body = json.dumps(body)
             if isinstance(body, str):
@@ -2393,7 +2410,8 @@ def make_handler(app):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if cors:  # the TV's receiver needs it on streams only
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -2403,8 +2421,9 @@ def make_handler(app):
 
         def do_OPTIONS(self):
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "*")
+            if self.path.startswith(("/s/", "/rec/")):
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Headers", "*")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -2453,8 +2472,17 @@ def make_handler(app):
                 except OSError:
                     pass
 
+        def _same_origin_json(self):
+            """Block cross-site POSTs: need a JSON body and, from a browser, our own Origin."""
+            if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
+                return False
+            origin = self.headers.get("Origin")
+            return not origin or urllib.parse.urlparse(origin).netloc == self.headers.get("Host")
+
         def do_POST(self):
             try:
+                if not self._same_origin_json():
+                    return self._send(403, {"error": "cross-site or non-JSON request refused"})
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if self.path == "/api/cast":
@@ -2518,7 +2546,7 @@ def make_handler(app):
             self.send_header("Content-Length", str(end - start + 1))
             if code == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", "*")  # TV receiver plays recordings
             self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length")
             self.end_headers()
             if self.command == "HEAD":
@@ -2545,9 +2573,12 @@ def make_handler(app):
             if parts[3:] == ["index.m3u8"]:
                 target = s["root"]
             else:
-                target = urllib.parse.parse_qs(p.query).get("u", [None])[0]
+                q = urllib.parse.parse_qs(p.query)
+                target = q.get("u", [None])[0]
                 if not target:
                     return self._send(400, {"error": "missing u"})
+                if not hmac.compare_digest(q.get("sig", [""])[0], sign_url(sid, target)):
+                    return self._send(403, {"error": "bad signature"})
             try:
                 data, ctype = http_get(target, referer=s["ref"])
             except urllib.error.HTTPError as e:
@@ -2559,8 +2590,8 @@ def make_handler(app):
                     return self._send(e.code, {"error": f"upstream {e.code}"})
             if data[:7] == b"#EXTM3U":
                 text = rewrite_playlist(data.decode("utf-8", "replace"), target, sid)
-                return self._send(200, text, "application/vnd.apple.mpegurl")
-            self._send(200, data, ctype or "application/octet-stream")
+                return self._send(200, text, "application/vnd.apple.mpegurl", cors=True)
+            self._send(200, data, ctype or "application/octet-stream", cors=True)
 
     return H
 

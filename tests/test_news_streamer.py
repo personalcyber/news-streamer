@@ -36,7 +36,7 @@ class Playlist(unittest.TestCase):
         out = ns.rewrite_playlist(pl, "https://h.com/live/index.m3u8", "7")
         self.assertIn("/s/7/p?u=https%3A%2F%2Fh.com%2Flive%2Fseg1.ts", out)
         self.assertIn("https%3A%2F%2Fo.com%2Fseg2.ts%3Fa%3D1", out)
-        self.assertIn('URI="/s/7/p?u=https%3A%2F%2Fh.com%2Flive%2Fkey.bin"', out)
+        self.assertIn('URI="/s/7/p?u=https%3A%2F%2Fh.com%2Flive%2Fkey.bin&sig=', out)
         self.assertIn("#EXTINF:4,", out)
 
 
@@ -311,6 +311,24 @@ class OpenEpg(unittest.TestCase):
         self.assertEqual(len(ns.schedule_window(c, a["start"] - 10, a["end"] + 10)), 1)
         c["airings"] = [dict(a, title="official")]
         self.assertEqual(ns.schedule_window(c, a["start"] - 10, a["end"] + 10)[0]["title"], "official")
+
+
+class Security(unittest.TestCase):
+    def test_sign(self):
+        a = ns.sign_url("1", "http://x/a")
+        self.assertEqual(a, ns.sign_url("1", "http://x/a"))
+        self.assertNotEqual(a, ns.sign_url("2", "http://x/a"))
+        self.assertNotEqual(a, ns.sign_url("1", "file:///etc/passwd"))
+
+    def test_scheme(self):
+        with self.assertRaises(ValueError):
+            ns.http_get("file:///etc/passwd")
+
+    def test_dns_loop(self):
+        buf = b"\xc0\x00"  # pointer to itself
+        with self.assertRaises(ValueError):
+            ns._dns_name(buf, 0)
+        self.assertEqual(ns._dns_name(b"\x03abc\x00", 0), ("abc", 5))
 
 
 if __name__ == "__main__":
