@@ -1511,7 +1511,7 @@ details.rest .guide{margin-top:.5rem;max-height:24rem}
   .btn.stop span{display:none}.btn.stop{padding:0}
 }
 </style>
-<script>try{document.documentElement.dataset.theme=localStorage.getItem('ns-theme')||'dark'}catch(e){}</script>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('ns-theme')||'light'}catch(e){}</script>
 <header class="app"><div class="wrap bar">
   <div class="brand">
     <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="var(--accent)"/><rect x="7" y="9.5" width="22" height="14.5" rx="3.5" fill="none" stroke="var(--on-accent)" stroke-width="2.4"/><path d="M13 28h10" stroke="var(--on-accent)" stroke-width="2.4" stroke-linecap="round"/><path d="M16 14.5v5l4.5-2.5z" fill="var(--on-accent)"/></svg>
@@ -1590,8 +1590,8 @@ details.rest .guide{margin-top:.5rem;max-height:24rem}
       <div class="box"><h3>Appearance</h3>
         <div class="pref"><label for="theme">Theme</label>
           <select id="theme" aria-label="Color theme">
-            <option value="dark">Night</option><option value="slate">Slate</option>
             <option value="light">Day</option><option value="sepia">Sepia</option>
+            <option value="slate">Slate</option><option value="dark">Night</option>
             <option value="contrast">High contrast</option>
           </select></div>
       </div>
@@ -1614,7 +1614,7 @@ const state = {data: null, q: '', now: null, busy: false, tvs: [], failed: false
 let pollTimer = null, firstScroll = true;
 {
   const sel = $('#theme'), root = document.documentElement;
-  sel.value = root.dataset.theme in {light:1,sepia:1,slate:1,dark:1,contrast:1} ? root.dataset.theme : 'dark';
+  sel.value = root.dataset.theme in {light:1,sepia:1,slate:1,dark:1,contrast:1} ? root.dataset.theme : 'light';
   sel.addEventListener('change', () => {
     root.dataset.theme = sel.value;
     try { localStorage.setItem('ns-theme', sel.value); } catch (e) {}

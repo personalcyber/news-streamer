@@ -14,7 +14,7 @@ Cast live news channels from livenewsmag.com to a Google TV / Chromecast, browse
 
 - **On air**: a card per castable channel (current show, time left, what is next) with Cast and Record buttons, then a scrollable timeline guide. Select any program to cast that channel live.
 - **Recordings**: scheduled, running and saved recordings. Play on a TV, download, stop, delete. Recordings are re-encoded to HEVC when a hardware encoder is found.
-- **Connect**: the Plex / Channels DVR URLs with copy buttons and setup steps, a TVs box to add or remove TVs by IP, and the theme picker (Night, Slate, Day, Sepia, High contrast).
+- **Connect**: the Plex / Channels DVR URLs with copy buttons and setup steps, a TVs box to add or remove TVs by IP, and the theme picker (Day, Sepia, Slate, Night, High contrast; Day is the default).
 - A bar at the bottom shows what is playing on your TV, with Stop.
 
 ## TVs
