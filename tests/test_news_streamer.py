@@ -377,5 +377,33 @@ class ManualTvs(unittest.TestCase):
             del os.environ["NEWS_STREAMER_HOST"]
 
 
+class Hardening(unittest.TestCase):
+    def test_public_addresses(self):
+        for bad in ("http://127.0.0.1/", "http://192.168.1.1/x", "http://169.254.169.254/",
+                    "http://10.0.0.1/", "http://[::1]/", "file:///etc/passwd", "ftp://1.1.1.1/"):
+            with self.assertRaises(ValueError, msg=bad):
+                ns.ensure_public_url(bad)
+        ns.ensure_public_url("http://93.184.216.34/")
+
+    def test_redirect_rules(self):
+        import io
+        h = ns._SafeRedirect()
+        req = ns.urllib.request.Request("http://93.184.216.34/a")
+        for new in ("ftp://93.184.216.34/x", "file:///etc/passwd", "http://127.0.0.1:9/x", "http://192.168.1.5/"):
+            with self.assertRaises(ns.urllib.error.HTTPError, msg=new):
+                h.redirect_request(req, io.BytesIO(), 302, "Found", {}, new)
+        self.assertIsNotNone(h.redirect_request(req, io.BytesIO(), 302, "Found", {}, "https://93.184.216.35/b"))
+        lan = ns.urllib.request.Request("http://192.168.1.5/a")  # LAN device may redirect inside the LAN
+        self.assertIsNotNone(h.redirect_request(lan, io.BytesIO(), 302, "Found", {}, "http://192.168.1.6/b"))
+
+    def test_host_header(self):
+        for ok in ("192.168.5.17:8787", "localhost:8787", "[::1]:8787", "mypc", "mypc.local:8787",
+                   "nas.lan", "10.0.0.1", None):
+            self.assertTrue(ns.host_allowed(ok), ok)
+        for bad in ("evil.example.com", "evil.example.com:8787", "a.b.c", "rebind.attacker.net:8787"):
+            self.assertFalse(ns.host_allowed(bad), bad)
+        self.assertTrue(ns.host_allowed("tv.example.com", ["tv.example.com"]))
+
+
 if __name__ == "__main__":
     unittest.main()

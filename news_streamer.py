@@ -12,6 +12,7 @@ Pure Python stdlib. No install: run ./news_streamer.py
 import argparse
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import concurrent.futures
 import datetime
@@ -65,8 +66,70 @@ def http_get(url, referer=None, timeout=20, max_bytes=None):
     if urllib.parse.urlparse(url).scheme not in ("http", "https"):
         raise ValueError("only http(s) URLs are fetched")
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OPENER.open(req, timeout=timeout) as r:
         return r.read(max_bytes), r.headers.get("Content-Type", "")
+
+
+_PUBLIC_CACHE = {}  # host -> (checked at, result); segments hit the same CDN host over and over
+
+
+def is_public_host(host):
+    """True if every address the host resolves to is a global (non-private) address."""
+    hit = _PUBLIC_CACHE.get(host)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    try:
+        infos = socket.getaddrinfo(host, None)
+        ok = bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global
+                                 for i in infos)
+    except (OSError, ValueError):
+        ok = False
+    _PUBLIC_CACHE[host] = (time.time(), ok)
+    return ok
+
+
+def ensure_public_url(url):
+    """Refuse non-http(s) URLs and hosts on loopback, private or link-local networks."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("only http(s) URLs are fetched")
+    if not is_public_host(u.hostname):
+        raise ValueError("refusing to fetch a private or local address")
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to http(s), and never from a public host to a private one."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = urllib.parse.urlparse(newurl)
+        if new.scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to a non-http scheme", headers, fp)
+        old_host = urllib.parse.urlparse(req.full_url).hostname or ""
+        if is_public_host(old_host) and not is_public_host(new.hostname or ""):
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to a private address", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirect)
+
+
+def host_allowed(header, extra=()):
+    """Host header check against DNS rebinding: IP literals, localhost, plain LAN names
+    (single label, .local, .lan, .home.arpa) and NEWS_STREAMER_ALLOWED_HOSTS. Other
+    names (anything an outsider can point at your LAN through DNS) are refused."""
+    if not header:
+        return True  # HTTP/1.0 client without Host: not a browser
+    h = header.strip().lower()
+    h = h[1:h.index("]")] if h.startswith("[") and "]" in h else h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+    h = h.rstrip(".")
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    allowed = {x.strip().lower() for x in os.environ.get("NEWS_STREAMER_ALLOWED_HOSTS", "").split(",") if x.strip()}
+    allowed |= {x.lower() for x in extra if x}
+    return (h in allowed or h == "localhost" or "." not in h
+            or h.endswith((".local", ".lan", ".home.arpa")))
 
 
 # ------------------------------------------------------------------- scraper
@@ -2525,7 +2588,15 @@ def make_handler(app):
         def _base(self):
             return "http://" + (self.headers.get("Host") or f"{app.my_ip('8.8.8.8')}:{app.port}")
 
+        def _host_ok(self):
+            if host_allowed(self.headers.get("Host"), [os.environ.get("NEWS_STREAMER_HOST", "")]):
+                return True
+            self._send(403, {"error": "unexpected Host header"})
+            return False
+
         def do_OPTIONS(self):
+            if not self._host_ok():
+                return
             self.send_response(204)
             if self.path.startswith(("/s/", "/rec/")):
                 self.send_header("Access-Control-Allow-Origin", "*")
@@ -2537,6 +2608,8 @@ def make_handler(app):
             self.do_GET()  # _send/_file omit the body when command == "HEAD"
 
         def do_GET(self):
+            if not self._host_ok():
+                return
             try:
                 p = urllib.parse.urlparse(self.path)
                 if p.path == "/":
@@ -2586,6 +2659,8 @@ def make_handler(app):
             return not origin or urllib.parse.urlparse(origin).netloc == self.headers.get("Host")
 
         def do_POST(self):
+            if not self._host_ok():
+                return
             try:
                 if not self._same_origin_json():
                     return self._send(403, {"error": "cross-site or non-JSON request refused"})
@@ -2689,11 +2764,15 @@ def make_handler(app):
                 if not hmac.compare_digest(q.get("sig", [""])[0], sign_url(sid, target)):
                     return self._send(403, {"error": "bad signature"})
             try:
+                ensure_public_url(target)
                 data, ctype = http_get(target, referer=s["ref"])
+            except ValueError as e:
+                return self._send(403, {"error": str(e)})
             except urllib.error.HTTPError as e:
                 if e.code in (401, 403) and target == s["root"]:
                     s = app.sessions.refresh(sid)
                     target = s["root"]
+                    ensure_public_url(target)
                     data, ctype = http_get(target, referer=s["ref"])
                 else:
                     return self._send(e.code, {"error": f"upstream {e.code}"})

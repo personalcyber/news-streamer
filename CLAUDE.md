@@ -32,7 +32,8 @@ The whole UI is one string, `INDEX_HTML`, with its CSS and JavaScript inline in 
 ## Security rules that are easy to break
 
 - Every state-changing POST must pass `_same_origin_json` (JSON content type, and an `Origin` that matches `Host`). CORS headers are allowed only on `/s/*` and `/rec/*`, because the TV's receiver needs them there. Never add them to `/api/*`.
-- `http_get` refuses non-http(s) schemes. Known unfixed review findings: no Host allowlist against DNS rebinding, redirects are not re-checked, and signed upstream playlist URLs are not checked against private addresses.
+- Every request passes `host_allowed` (DNS rebinding defence): IP literals, localhost and plain LAN names only, plus `NEWS_STREAMER_ALLOWED_HOSTS` and `NEWS_STREAMER_HOST`. A new public hostname for the server needs one of those variables.
+- `http_get` goes through `_OPENER`, which follows redirects only to http(s) and never from a public host to a private one. `_proxy` additionally refuses upstream hosts that resolve to private, loopback or link-local addresses (`ensure_public_url`), so the proxy cannot be pointed at the LAN. Known limit: the address is checked and then resolved again when connecting, so a host that flips its DNS between the two is not caught.
 
 ## Gotchas
 
