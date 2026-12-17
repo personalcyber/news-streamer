@@ -11,6 +11,7 @@ Pure Python stdlib. No install: run ./news_streamer.py
 """
 import argparse
 import hashlib
+import http.client
 import hmac
 import ipaddress
 import secrets
@@ -57,7 +58,7 @@ SKIP_SLUGS = {
 
 
 # --------------------------------------------------------------- http helpers
-def http_get(url, referer=None, timeout=20, max_bytes=None):
+def http_get(url, referer=None, timeout=20, max_bytes=None, public_only=False):
     headers = {"User-Agent": UA, "Accept": "*/*"}
     if referer:
         headers["Referer"] = referer
@@ -66,26 +67,50 @@ def http_get(url, referer=None, timeout=20, max_bytes=None):
     if urllib.parse.urlparse(url).scheme not in ("http", "https"):
         raise ValueError("only http(s) URLs are fetched")
     req = urllib.request.Request(url, headers=headers)
-    with _OPENER.open(req, timeout=timeout) as r:
+    with (_PUBLIC_OPENER if public_only else _OPENER).open(req, timeout=timeout) as r:
         return r.read(max_bytes), r.headers.get("Content-Type", "")
-
-
-_PUBLIC_CACHE = {}  # host -> (checked at, result); segments hit the same CDN host over and over
 
 
 def is_public_host(host):
     """True if every address the host resolves to is a global (non-private) address."""
-    hit = _PUBLIC_CACHE.get(host)
-    if hit and time.time() - hit[0] < 60:
-        return hit[1]
     try:
         infos = socket.getaddrinfo(host, None)
-        ok = bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global
-                                 for i in infos)
+        return bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global
+                                   for i in infos)
     except (OSError, ValueError):
-        ok = False
-    _PUBLIC_CACHE[host] = (time.time(), ok)
-    return ok
+        return False
+
+
+def _connect_public(host, port, timeout):
+    """Resolve once, keep only global addresses, and connect to one of those.
+    Connecting to the checked address (not the name) closes the DNS-rebinding gap."""
+    last = ValueError("refusing to fetch a private or local address")
+    for fam, typ, proto, _, addr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        try:
+            if not ipaddress.ip_address(addr[0].split("%")[0]).is_global:
+                continue
+            sock = socket.socket(fam, typ, proto)
+        except (ValueError, OSError):
+            continue
+        try:
+            sock.settimeout(timeout)
+            sock.connect(addr)
+            return sock
+        except OSError as e:
+            sock.close()
+            last = e
+    raise last
+
+
+class _PinnedHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _connect_public(self.host, self.port, self.timeout)
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def connect(self):
+        sock = _connect_public(self.host, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def ensure_public_url(url):
@@ -109,7 +134,20 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTP, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPS, req, context=self._context)
+
+
 _OPENER = urllib.request.build_opener(_SafeRedirect)
+# for upstream stream hosts: global addresses only, checked at connect time, every hop
+_PUBLIC_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _PinnedHTTPHandler, _PinnedHTTPSHandler, _SafeRedirect)
 
 
 def host_allowed(header, extra=()):
@@ -2764,16 +2802,14 @@ def make_handler(app):
                 if not hmac.compare_digest(q.get("sig", [""])[0], sign_url(sid, target)):
                     return self._send(403, {"error": "bad signature"})
             try:
-                ensure_public_url(target)
-                data, ctype = http_get(target, referer=s["ref"])
+                data, ctype = http_get(target, referer=s["ref"], public_only=True)
             except ValueError as e:
                 return self._send(403, {"error": str(e)})
             except urllib.error.HTTPError as e:
                 if e.code in (401, 403) and target == s["root"]:
                     s = app.sessions.refresh(sid)
                     target = s["root"]
-                    ensure_public_url(target)
-                    data, ctype = http_get(target, referer=s["ref"])
+                    data, ctype = http_get(target, referer=s["ref"], public_only=True)
                 else:
                     return self._send(e.code, {"error": f"upstream {e.code}"})
             if data[:7] == b"#EXTM3U":

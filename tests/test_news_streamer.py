@@ -405,5 +405,45 @@ class Hardening(unittest.TestCase):
         self.assertTrue(ns.host_allowed("tv.example.com", ["tv.example.com"]))
 
 
+class Pinned(unittest.TestCase):
+    def test_private_refused_at_connect(self):
+        for h in ("127.0.0.1", "localhost", "192.168.1.1", "169.254.169.254"):
+            with self.assertRaises(ValueError, msg=h):
+                ns._connect_public(h, 80, 2)
+
+    def test_local_server_unreachable_when_public_only(self):
+        import http.server, threading
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/" % srv.server_port
+        try:
+            self.assertEqual(ns.http_get(url)[0], b"ok")
+            with self.assertRaises(ValueError):
+                ns.http_get(url, public_only=True)
+        finally:
+            srv.shutdown()
+
+    def test_connects_only_to_checked_address(self):
+        calls = []
+        class Sock:
+            def __init__(self, *a): pass
+            def settimeout(self, t): pass
+            def connect(self, addr): calls.append(addr)
+            def close(self): pass
+        old_gai, old_sock = ns.socket.getaddrinfo, ns.socket.socket
+        ns.socket.getaddrinfo = lambda *a, **k: [
+            (2, 1, 6, "", ("10.0.0.1", 80)), (2, 1, 6, "", ("93.184.216.34", 80))]
+        ns.socket.socket = Sock
+        try:
+            ns._connect_public("cdn.example", 80, 2)
+        finally:
+            ns.socket.getaddrinfo, ns.socket.socket = old_gai, old_sock
+        self.assertEqual(calls, [("93.184.216.34", 80)])
+
+
 if __name__ == "__main__":
     unittest.main()
