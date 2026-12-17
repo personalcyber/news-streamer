@@ -331,5 +331,38 @@ class Security(unittest.TestCase):
         self.assertEqual(ns._dns_name(b"\x03abc\x00", 0), ("abc", 5))
 
 
+class ManualTvs(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.TemporaryDirectory()
+        self.old = ns.CONFIG_DIR
+        ns.CONFIG_DIR = self.d.name
+        os.environ["NEWS_STREAMER_TVS"] = "10.0.0.5, bogus"
+
+    def tearDown(self):
+        ns.CONFIG_DIR = self.old
+        os.environ.pop("NEWS_STREAMER_TVS", None)
+        self.d.cleanup()
+
+    def test_list(self):
+        ns.add_manual_tv("192.168.1.20")
+        ns.add_manual_tv("192.168.1.20")
+        self.assertEqual(ns.manual_tv_ips(), ["10.0.0.5", "192.168.1.20"])
+        ns.remove_manual_tv("192.168.1.20")
+        self.assertEqual(ns.manual_tv_ips(), ["10.0.0.5"])
+
+    def test_bad_ip(self):
+        for bad in ("", "tv.local", "1.2.3", "999.1.1.1"):
+            with self.assertRaises(ValueError):
+                ns.add_manual_tv(bad)
+
+    def test_host_override(self):
+        os.environ["NEWS_STREAMER_HOST"] = "192.168.5.67"
+        try:
+            self.assertEqual(ns.App(1).my_ip("1.2.3.4"), "192.168.5.67")
+        finally:
+            del os.environ["NEWS_STREAMER_HOST"]
+
+
 if __name__ == "__main__":
     unittest.main()

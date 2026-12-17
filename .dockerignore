@@ -1,0 +1,10 @@
+.git
+.claude
+.agents
+.impeccable
+__pycache__
+tests
+server.log
+recordings
+config
+skills-lock.json

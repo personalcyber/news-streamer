@@ -1,0 +1,19 @@
+services:
+  news-streamer:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      # The TV and your media server must reach this address, not the container's.
+      NEWS_STREAMER_HOST: ${HOST_IP:?set HOST_IP to this machine's LAN IP, e.g. HOST_IP=192.168.1.10}
+      # No mDNS inside a bridge network: list your TVs (or add them in the web UI, Connect tab).
+      NEWS_STREAMER_NO_MDNS: "1"
+      NEWS_STREAMER_TVS: ${TV_IPS:-}
+    devices:
+      - /dev/dri:/dev/dri   # optional: Intel Quick Sync HEVC re-encode; remove if no iGPU
+    volumes:
+      - ./recordings:/recordings
+      - ./config:/config
+    # Linux alternative with automatic TV discovery: delete `ports:` and NEWS_STREAMER_HOST/_NO_MDNS
+    # above and add:  network_mode: host

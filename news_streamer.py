@@ -962,7 +962,7 @@ def parse_mdns(buf):
     return recs
 
 
-def discover_tvs(wait=3.0):
+def _mdns_tvs(wait=3.0):
     q = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
     for lab in ("_googlecast", "_tcp", "local"):
         q += bytes([len(lab)]) + lab.encode()
@@ -1032,6 +1032,66 @@ def discover_tvs(wait=3.0):
 
 CONFIG_DIR = os.environ.get("NEWS_STREAMER_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".config", "news-streamer")
+IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
+
+
+def _saved_tv_ips():
+    try:
+        with open(os.path.join(CONFIG_DIR, "tvs.json")) as f:
+            return [i for i in json.load(f) if isinstance(i, str) and IPV4.fullmatch(i)]
+    except (OSError, ValueError):
+        return []
+
+
+def manual_tv_ips():
+    """TVs given by hand: NEWS_STREAMER_TVS=ip,ip and those added in the web UI."""
+    env = [x.strip() for x in os.environ.get("NEWS_STREAMER_TVS", "").split(",")]
+    return list(dict.fromkeys(i for i in env + _saved_tv_ips() if IPV4.fullmatch(i)))
+
+
+def add_manual_tv(ip):
+    ip = (ip or "").strip()
+    if not IPV4.fullmatch(ip) or any(int(x) > 255 for x in ip.split(".")):
+        raise ValueError("enter an IPv4 address like 192.168.1.20")
+    ips = _saved_tv_ips()
+    if ip not in ips:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(os.path.join(CONFIG_DIR, "tvs.json"), "w") as f:
+            json.dump(ips + [ip], f)
+
+
+def remove_manual_tv(ip):
+    ips = _saved_tv_ips()
+    if ip in ips:
+        with open(os.path.join(CONFIG_DIR, "tvs.json"), "w") as f:
+            json.dump([i for i in ips if i != ip], f)
+
+
+def tv_info(ip):
+    """Name and model of a Cast device at ip, asked directly (no mDNS needed)."""
+    name, model = ip, ""
+    try:
+        body, _ = http_get(f"http://{ip}:8008/setup/eureka_info?options=detail", timeout=3)
+        j = json.loads(body)
+        name = j.get("name") or ip
+        model = (j.get("detail") or {}).get("model_name", "")
+    except Exception:
+        pass
+    return {"name": name, "ip": ip, "port": 8009, "model": model, "video": True, "manual": True}
+
+
+def discover_tvs(wait=3.0):
+    """mDNS discovery (skip with NEWS_STREAMER_NO_MDNS=1) plus the manual list."""
+    found = [] if os.environ.get("NEWS_STREAMER_NO_MDNS") else _mdns_tvs(wait)
+    have = {t["ip"] for t in found}
+    extra = [i for i in manual_tv_ips() if i not in have]
+    if extra:
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            found += list(ex.map(tv_info, extra))
+    saved = set(_saved_tv_ips())
+    for t in found:
+        t["removable"] = t["ip"] in saved
+    return sorted(found, key=lambda t: t["name"].lower())
 
 
 def load_last_tv():
@@ -1326,6 +1386,12 @@ details.rest .guide{margin-top:.5rem;max-height:24rem}
 .pref{display:flex;align-items:center;gap:.75rem;margin-top:.9rem}
 .pref label{color:var(--muted);font-size:.875rem}
 
+.tvlist{list-style:none;margin:.75rem 0 0;padding:0;display:grid;gap:.4rem}
+.tvlist li{display:flex;align-items:center;gap:.6rem;justify-content:space-between;padding:.5rem .7rem;border-radius:10px;background:var(--raised);font-size:.875rem}
+.tvlist small{color:var(--muted)}
+.tvlist .btn{min-height:34px;padding:0 .7rem;font-size:.8125rem}
+.addtv{display:flex;gap:.5rem;margin-top:.75rem}
+.addtv input{flex:1;min-width:0;width:auto}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes pulse{50%{opacity:.4}}
 @keyframes rise{from{opacity:0;transform:translate(-50%,1.25rem)}}
@@ -1407,6 +1473,15 @@ details.rest .guide{margin-top:.5rem;max-height:24rem}
       <div class="box"><h3>Plex</h3><ol>
 <li>Settings &rarr; Live TV &amp; DVR &rarr; Set Up Plex DVR. Plex needs an XMLTV-compatible tuner source such as an IPTV bridge (e.g. Threadfin or xTeVe): point the bridge at the playlist and guide URLs, then add the bridge as the tuner in Plex.</li>
 <li>Pick the bridge&rsquo;s guide when Plex asks for EPG data.</li></ol></div>
+      <div class="box"><h3>TVs</h3>
+        <p class="note">TVs are found automatically on the LAN. If this runs in Docker without host networking, add each TV by IP.</p>
+        <ul class="tvlist" id="tvlist"></ul>
+        <form class="addtv" id="addtv">
+          <label class="sr" for="tvip">TV IP address</label>
+          <input id="tvip" type="text" inputmode="decimal" placeholder="192.168.1.20" autocomplete="off" pattern="[0-9.]+">
+          <button class="btn" type="submit">Add TV</button>
+        </form>
+      </div>
       <div class="box"><h3>Appearance</h3>
         <div class="pref"><label for="theme">Theme</label>
           <select id="theme" aria-label="Color theme">
@@ -1508,8 +1583,33 @@ async function scanTvs() {
     setStatus('', 'Pick a program to cast its channel to ' + tvName() + '.');
   }
   btn.classList.remove('spin'); btn.disabled = false;
+  renderTvList();
   renderRecs();
 }
+
+function renderTvList() {
+  const ul = $('#tvlist');
+  ul.replaceChildren();
+  state.tvs.forEach(t => {
+    const li = el('li'), nm = el('span', null, t.name + ' ');
+    nm.append(el('small', null, t.ip));
+    li.append(nm);
+    if (t.removable) {
+      const b = el('button', 'btn', 'Remove'); b.type = 'button';
+      b.onclick = async () => { try { await api('/api/tvs/remove', {ip: t.ip}); } catch (e) { setStatus('err', "Couldn't remove: " + e.message); } scanTvs(); };
+      li.append(b);
+    }
+    ul.append(li);
+  });
+  if (!state.tvs.length) ul.append(el('li', null, 'No TVs yet.'));
+}
+$('#addtv').onsubmit = async e => {
+  e.preventDefault();
+  const ip = $('#tvip').value.trim();
+  try { await api('/api/tvs/add', {ip}); $('#tvip').value = ''; setStatus('ok', ['Added ', {b: ip}, '.']); }
+  catch (err) { setStatus('err', "Couldn't add TV: " + err.message); return; }
+  scanTvs();
+};
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -2339,6 +2439,8 @@ class App:
                 print("refresh:", e, file=sys.stderr)
 
     def my_ip(self, tv_ip):
+        if os.environ.get("NEWS_STREAMER_HOST"):  # behind Docker NAT: advertise the host's LAN IP
+            return os.environ["NEWS_STREAMER_HOST"]
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect((tv_ip, 9))
         ip = s.getsockname()[0]
@@ -2485,7 +2587,10 @@ def make_handler(app):
                     return self._send(403, {"error": "cross-site or non-JSON request refused"})
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
-                if self.path == "/api/cast":
+                if self.path in ("/api/tvs/add", "/api/tvs/remove"):
+                    (add_manual_tv if self.path.endswith("add") else remove_manual_tv)(body.get("ip"))
+                    self._send(200, {"ok": True})
+                elif self.path == "/api/cast":
                     name, url = app.cast(body["tv"], body["channel"])
                     self._send(200, {"ok": True, "name": name, "url": url})
                 elif self.path == "/api/stop":

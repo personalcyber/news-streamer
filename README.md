@@ -12,8 +12,17 @@ Cast live news channels from livenewsmag.com to a Google TV / Chromecast, browse
 
 - **On air**: a card per castable channel (current show, time left, what is next) with Cast and Record buttons, then a scrollable timeline guide. Select any program to cast that channel live.
 - **Recordings**: scheduled, running and saved recordings. Play on a TV, download, stop, delete. Recordings are re-encoded to HEVC when a hardware encoder is found.
-- **Connect**: the Plex / Channels DVR URLs with copy buttons, setup steps, and the theme picker (Night, Slate, Day, Sepia, High contrast).
+- **Connect**: the Plex / Channels DVR URLs with copy buttons and setup steps, a TVs box to add or remove TVs by IP, and the theme picker (Night, Slate, Day, Sepia, High contrast).
 - A bar at the bottom shows what is playing on your TV, with Stop.
+
+## TVs
+
+TVs are found automatically with mDNS. To add one by hand, which you need when mDNS cannot reach the LAN (Docker bridge networking, other subnets):
+
+- set `NEWS_STREAMER_TVS=192.168.1.20,192.168.1.21`, or
+- add it in the web UI (Connect, TVs). These are saved in `config/tvs.json` and can be removed there.
+
+`NEWS_STREAMER_NO_MDNS=1` skips the multicast scan completely. On the command line, `--tv <ip>` needs no discovery.
 
 ## Plex / Channels DVR
 
@@ -43,14 +52,31 @@ Per channel, first match wins:
 
 Each logo is the favicon of the channel's own website (`OFFICIAL_SITES`): the largest icon the page declares, else `/favicon.ico`. Channels with no reachable favicon show initials in the web UI and have no logo in the feeds.
 
+## Docker
+
+    HOST_IP=192.168.1.10 TV_IPS=192.168.1.20 docker compose up -d
+
+1. `HOST_IP` (required) is this machine's LAN address. The TV and your media server use it to reach the stream, and the server hands it to the TV as the stream URL.
+2. `TV_IPS` is a comma separated list of TV addresses. You can leave it out and add TVs later in the web UI.
+3. Open `http://<HOST_IP>:8787/`.
+
+Details:
+
+- The compose file uses a normal bridge network, which cannot carry mDNS, so TVs are added by IP. Give your TVs DHCP reservations so their addresses stay put.
+- For automatic discovery on Linux, use `network_mode: host` instead: delete `ports:`, `NEWS_STREAMER_HOST` and `NEWS_STREAMER_NO_MDNS`, and add `network_mode: host` (see the comment in `docker-compose.yml`). Host networking does not work on Docker Desktop.
+- Recordings go to `./recordings`; config, the TV list and the Open EPG cache go to `./config`. Keep both as volumes.
+- The `/dev/dri` device line enables Intel Quick Sync HEVC re-encoding. Remove it if the host has no Intel GPU; recordings are then saved as received.
+- With Podman, rootless builds need subuid/subgid ranges for your user (`/etc/subuid`).
+
 ## How it works
 
 Scrapes the channel page for its HLS (`.m3u8`) URL, serves it through a local proxy (adds Referer, rewrites playlists, CORS), and tells the TV (Default Media Receiver, Cast v2) to play the proxy URL. `/live/<slug>.m3u8` resolves a stream on first request and reuses the session for 30 minutes.
 
 ## Notes
 
+- Keep the server on a trusted LAN. Stream URLs are signed per run, and state-changing requests must come from the page's own origin, but there is no login.
 - PC and TV must be on the same network. Fedora firewall may block the TV: `sudo firewall-cmd --add-port=8787/tcp`.
 - Iframe-only channels (e.g. BBC via FilmOn) have no extractable stream and are marked `--`.
 - Stream tokens expire (~2h); recast to refresh. Some upstream CDNs go dead (C-SPAN currently does not resolve in DNS).
-- Environment: `NEWS_STREAMER_CONFIG` (config and cache dir), `NEWS_STREAMER_DIR` (recordings), `NEWS_STREAMER_REENCODE` (`auto`, `off` or an encoder name), `NEWS_STREAMER_REENCODE_RATIO`.
+- Environment: `NEWS_STREAMER_TVS` (comma separated TV IPs), `NEWS_STREAMER_HOST` (address advertised to TVs), `NEWS_STREAMER_NO_MDNS=1` (skip discovery), `NEWS_STREAMER_CONFIG` (config and cache dir), `NEWS_STREAMER_DIR` (recordings), `NEWS_STREAMER_REENCODE` (`auto`, `off` or an encoder name), `NEWS_STREAMER_REENCODE_RATIO`.
 - Tests: `python3 -m unittest discover -s tests`

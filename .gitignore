@@ -228,3 +228,5 @@ server.log
 .agents/
 .impeccable/
 skills-lock.json
+recordings/
+config/
