@@ -1,0 +1,56 @@
+# news-streamer
+
+Cast live news channels from livenewsmag.com to a Google TV / Chromecast, browse a TV guide, record shows, and serve the channels to Plex or Channels DVR. Single file, Python 3 stdlib only. No install.
+
+    ./news_streamer.py channels            # list channels (OK = castable)
+    ./news_streamer.py tvs                 # find TVs on the LAN
+    ./news_streamer.py cast cnn --tv Den   # name fragment or IP; Ctrl-C stops
+    ./news_streamer.py stop --tv Den
+    ./news_streamer.py serve               # web UI on http://<this-pc>:8787/
+
+## Web UI (`serve`)
+
+- **On air**: a card per castable channel (current show, time left, what is next) with Cast and Record buttons, then a scrollable timeline guide. Select any program to cast that channel live.
+- **Recordings**: scheduled, running and saved recordings. Play on a TV, download, stop, delete. Recordings are re-encoded to HEVC when a hardware encoder is found.
+- **Connect**: the Plex / Channels DVR URLs with copy buttons, setup steps, and the theme picker (Night, Slate, Day, Sepia, High contrast).
+- A bar at the bottom shows what is playing on your TV, with Stop.
+
+## Plex / Channels DVR
+
+With `serve` running:
+
+| What | URL |
+|---|---|
+| Playlist (M3U) | `http://<this-pc>:8787/playlist.m3u` |
+| Guide (XMLTV) | `http://<this-pc>:8787/epg.xml` |
+| Stream | `http://<this-pc>:8787/live/<slug>.m3u8` |
+
+- `playlist.m3u?start=50` numbers channels from 50 (`tvg-chno`).
+- Only channels whose stream check passed are listed. Each has `tvg-logo`; the guide carries an `<icon>` per channel.
+- Channels DVR: Settings, Sources, Add Source, Custom Channels, Stream Format HLS, paste both URLs. Channels DVR can also be configured with `PUT /providers/m3u/sources/<name>` on port 8089.
+- Plex cannot read M3U/XMLTV directly. Put an IPTV bridge (Threadfin, xTeVe) in front and add the bridge as the tuner.
+- The server answers `GET` and `HEAD`.
+
+## Schedules
+
+Per channel, first match wins:
+
+1. The network's own site (CNN, MS NOW, C-SPAN, CW).
+2. Open EPG (open-epg.com): fetched at start and once a day, mapped in `OPENEPG_CHANNELS`. Files are cached in `~/.config/news-streamer/openepg/`. A cache under 4h old is reused at start, because the site allows 20 downloads per file per day. Data covers about 2 days.
+3. The weekly grid on the livenewsmag.com channel page.
+
+## Channel logos
+
+Each logo is the favicon of the channel's own website (`OFFICIAL_SITES`): the largest icon the page declares, else `/favicon.ico`. Channels with no reachable favicon show initials in the web UI and have no logo in the feeds.
+
+## How it works
+
+Scrapes the channel page for its HLS (`.m3u8`) URL, serves it through a local proxy (adds Referer, rewrites playlists, CORS), and tells the TV (Default Media Receiver, Cast v2) to play the proxy URL. `/live/<slug>.m3u8` resolves a stream on first request and reuses the session for 30 minutes.
+
+## Notes
+
+- PC and TV must be on the same network. Fedora firewall may block the TV: `sudo firewall-cmd --add-port=8787/tcp`.
+- Iframe-only channels (e.g. BBC via FilmOn) have no extractable stream and are marked `--`.
+- Stream tokens expire (~2h); recast to refresh. Some upstream CDNs go dead (C-SPAN currently does not resolve in DNS).
+- Environment: `NEWS_STREAMER_CONFIG` (config and cache dir), `NEWS_STREAMER_DIR` (recordings), `NEWS_STREAMER_REENCODE` (`auto`, `off` or an encoder name), `NEWS_STREAMER_REENCODE_RATIO`.
+- Tests: `python3 -m unittest discover -s tests`

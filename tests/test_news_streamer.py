@@ -1,0 +1,317 @@
+import os
+import struct
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import news_streamer as ns  # noqa: E402
+
+
+class Scrape(unittest.TestCase):
+    def test_links(self):
+        h = ('<a href="https://www.livenewsmag.com/c-span-live-stream/">x</a>'
+             '<a href="https://www.livenewsmag.com/about-us/">x</a>'
+             '<a href="https://www.livenewsmag.com/category/american/">x</a>'
+             '<a href="https://livenewsmag.com/c-span-live-stream/">dup</a>'
+             '<a href="https://www.livenewsmag.com/page/2/">x</a>')
+        self.assertEqual([s for s, _ in ns.parse_channel_links(h)],
+                         ["c-span-live-stream"])
+
+    def test_m3u8_escaped(self):
+        h = r'var s="https:\/\/cdn.x.org\/a\/index.m3u8?t=1&amp;h=2";'
+        self.assertEqual(ns.find_m3u8(h), "https://cdn.x.org/a/index.m3u8?t=1&h=2")
+
+    def test_m3u8_none(self):
+        self.assertIsNone(ns.find_m3u8("<iframe src='x'></iframe>"))
+
+    def test_iframes(self):
+        self.assertEqual(ns.find_iframes('<iframe width=1 src="http://a/b">'),
+                         ["http://a/b"])
+
+
+class Playlist(unittest.TestCase):
+    def test_rewrite(self):
+        pl = ('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+              '#EXTINF:4,\nseg1.ts\nhttps://o.com/seg2.ts?a=1\n')
+        out = ns.rewrite_playlist(pl, "https://h.com/live/index.m3u8", "7")
+        self.assertIn("/s/7/p?u=https%3A%2F%2Fh.com%2Flive%2Fseg1.ts", out)
+        self.assertIn("https%3A%2F%2Fo.com%2Fseg2.ts%3Fa%3D1", out)
+        self.assertIn('URI="/s/7/p?u=https%3A%2F%2Fh.com%2Flive%2Fkey.bin"', out)
+        self.assertIn("#EXTINF:4,", out)
+
+
+class Cast(unittest.TestCase):
+    def test_roundtrip(self):
+        raw = ns.encode_cast_message("sender-0", "receiver-0", ns.NS_CONN,
+                                     '{"type":"CONNECT"}')
+        m = ns.decode_cast_message(raw)
+        self.assertEqual((m["src"], m["dst"], m["ns"], m["payload"]),
+                         ("sender-0", "receiver-0", ns.NS_CONN, '{"type":"CONNECT"}'))
+
+    def test_long_payload_varint(self):
+        p = "x" * 300
+        m = ns.decode_cast_message(ns.encode_cast_message("a", "b", "c", p))
+        self.assertEqual(m["payload"], p)
+
+
+def _name(n):
+    return b"".join(bytes([len(x)]) + x.encode() for x in n.split(".")) + b"\0"
+
+
+def _rr(name, typ, rd):
+    return _name(name) + struct.pack(">HHIH", typ, 1, 120, len(rd)) + rd
+
+
+class Mdns(unittest.TestCase):
+    def test_parse(self):
+        inst = "Den._googlecast._tcp.local"
+        host = "abc.local"
+        pkt = struct.pack(">6H", 0, 0x8400, 0, 4, 0, 0)
+        pkt += _rr("_googlecast._tcp.local", 12, _name(inst))
+        pkt += _rr(inst, 33, struct.pack(">HHH", 0, 0, 8009) + _name(host))
+        txt = b"fn=Living Room"
+        pkt += _rr(inst, 16, bytes([len(txt)]) + txt)
+        pkt += _rr(host, 1, bytes([192, 168, 1, 5]))
+        recs = {(n, t): v for n, t, v in ns.parse_mdns(pkt)}
+        self.assertEqual(recs[(inst, 33)], (host, 8009))
+        self.assertEqual(recs[(inst, 16)], {"fn": "Living Room"})
+        self.assertEqual(recs[(host, 1)], "192.168.1.5")
+
+
+class Schedule(unittest.TestCase):
+    TABLE = ("<p>Weekdays Program</p><table><tr><td>Sr</td><td>Program</td><td>Timing</td>"
+             "<td>Category</td></tr>"
+             "<tr><td>1</td><td>Early</td><td>5:00AM</td><td>Morning</td></tr>"
+             "<tr><td>2</td><td>Midday</td><td>12:00PM</td><td>News</td></tr></table>"
+             "<p>Weekend</p><table><tr><td>Program</td><td>Time</td></tr>"
+             "<tr><td>Brunch</td><td>Saturday at 10:00AM Sunday at 11:00AM</td></tr></table>")
+
+    def test_parse_days_and_times(self):
+        sl = ns.parse_schedule(self.TABLE)
+        got = [(s["title"], s["days"], s["start"]) for s in sl]
+        self.assertIn(("Early", [0, 1, 2, 3, 4], 300), got)
+        self.assertIn(("Midday", [0, 1, 2, 3, 4], 720), got)
+        self.assertIn(("Brunch", [5], 600), got)
+        self.assertIn(("Brunch", [6], 660), got)
+
+    def test_untagged_times_move_forward(self):
+        t, _ = ns.parse_times("9:15", None, None)
+        self.assertEqual(t[0][1], 9 * 60 + 15)
+        t, _ = ns.parse_times("1:30", None, 13 * 60)
+        self.assertEqual(t[0][1], 13 * 60 + 30)
+
+    def test_dayless_table_keeps_first_day(self):
+        h = ("<table><tr><td>Program</td><td>Timing</td></tr>"
+             "<tr><td>A</td><td>6:00 AM</td></tr><tr><td>B</td><td>8:00 PM</td></tr>"
+             "<tr><td>C</td><td>9:00 AM</td></tr></table>")
+        self.assertEqual([s["title"] for s in ns.parse_schedule(h)], ["A", "B"])
+
+    def test_msnbc_rows(self):
+        h = ('<div class="msnbc-program-row"><div class="msnbc-program-time"> 6:00 AM </div>'
+             '<div class="msnbc-program-info"><div class="msnbc-program-title"> Morning Joe </div>'
+             '<div class="msnbc-program-host"> Joe </div></div>'
+             '<div class="msnbc-program-status"> LIVE </div></div>')
+        sl = ns.parse_schedule(h)
+        self.assertEqual((sl[0]["title"], sl[0]["host"], sl[0]["start"]), ("Morning Joe", "Joe", 360))
+
+    def test_window(self):
+        import datetime, zoneinfo
+        tz = zoneinfo.ZoneInfo("America/New_York")
+        c = {"tz": "America/New_York", "schedule": ns.parse_schedule(self.TABLE)}
+        mon = datetime.datetime(2026, 12, 14, 0, 0, tzinfo=tz)  # a Monday
+        w0, w1 = mon.timestamp() + 3 * 3600, mon.timestamp() + 19 * 3600
+        got = [(r["title"], r["start"] - mon.timestamp(), r["end"] - mon.timestamp())
+               for r in ns.schedule_window(c, w0, w1)]
+        # length unknown: each program is capped at 3 hours
+        self.assertEqual(got, [("Early", 5 * 3600, 8 * 3600), ("Midday", 12 * 3600, 15 * 3600)])
+
+    def test_window_weekend_slot(self):
+        import datetime, zoneinfo
+        tz = zoneinfo.ZoneInfo("America/New_York")
+        c = {"tz": "America/New_York", "schedule": ns.parse_schedule(self.TABLE)}
+        sat = datetime.datetime(2026, 12, 19, 0, 0, tzinfo=tz)
+        w = ns.schedule_window(c, sat.timestamp(), sat.timestamp() + 86400)
+        self.assertEqual([r["title"] for r in w], ["Brunch"])
+
+    def test_guide_view_shape(self):
+        c = {"slug": "x", "name": "X", "url": "u", "tz": "America/New_York", "tz_stated": True,
+             "supported": True, "schedule": ns.parse_schedule(self.TABLE)}
+        g = ns.guide_view([c, {"slug": "y", "name": "Y", "url": "u"}], now=1_800_000_000)
+        self.assertEqual(g["end"] - g["start"], 16 * 3600)
+        self.assertTrue(g["start"] <= g["now"] < g["end"])
+        self.assertIsNone(g["channels"][1]["has_schedule"])
+
+
+class OfficialSchedules(unittest.TestCase):
+    def test_cnn(self):
+        h = ('<div class="tv-schedule__entry tv-schedule__entry-region-N"\n id="2026-12-17T23:00:00.000Z">'
+             '<div class="tv-schedule__entry-title"><a href="x">The Lead</a> </div>'
+             '<div class="tv-schedule__entry-duration">60</div>'
+             '<div class="tv-schedule__entry-description">Jake &amp; co</div></div>'
+             '<div class="tv-schedule__entry tv-schedule__entry-region-LA" id="2026-12-17T23:00:00.000Z">'
+             '<div class="tv-schedule__entry-title"><a>Other</a></div>'
+             '<div class="tv-schedule__entry-duration">30</div></div>')
+        a = ns.parse_cnn_schedule(h)["airings"]
+        self.assertEqual([(x["title"], x["end"] - x["start"], x["desc"]) for x in a],
+                         [("The Lead", 3600, "Jake & co")])
+        self.assertEqual(a[0]["start"], 1797548400.0)
+
+    def test_msnow(self):
+        h = ("<p>Morning Joe</p><p>Weekdays at 6AM ET</p>"
+             "<p>Deadline: White House with Nicolle Wallace</p><p>Weeknights at 4PM &amp; 7PM ET</p>"
+             "<p>The Briefing with Jen Psaki</p><p>Tuesdays \u2013 Fridays at 9PM ET</p>"
+             "<p>The Weekend</p><p>Weekends at 7AM ET</p>")
+        got = {(x["title"], x["start"], tuple(x["days"])): x["host"]
+               for x in ns.parse_msnow_schedule(h)["schedule"]}
+        self.assertIn(("Morning Joe", 360, (0, 1, 2, 3, 4)), got)
+        self.assertEqual(got[("Deadline: White House", 960, (0, 1, 2, 3, 4))], "Nicolle Wallace")
+        self.assertIn(("Deadline: White House", 1140, (0, 1, 2, 3, 4)), got)
+        self.assertIn(("The Briefing", 1260, (1, 2, 3, 4)), got)
+        self.assertIn(("The Weekend", 420, (5, 6)), got)
+
+    def test_cspan(self):
+        h = ('<section class="schedule-day" id="2026-12-17"><ul class=\'programs\'>'
+             '<li> <span class="time"><time>7:00am</time></span> <h4 class="title"><a><em>Washington Journal:</em> Dec 17</a></h4>'
+             '<div><span class="duration">2 hours, 0 minute</span></div></li>'
+             '<li> <span class="time"><time>9:30pm</time></span> <h4 class="title"><a>Evening</a></h4>'
+             '<div><span class="duration">1 hour, 30 minute</span></div></li></ul>')
+        a = ns.parse_cspan_schedule(h)["airings"]
+        self.assertEqual([(x["title"], (x["end"] - x["start"]) / 60) for x in a],
+                         [("Washington Journal: Dec 17", 120.0), ("Evening", 90.0)])
+
+    def test_cw(self):
+        h = ("<p>today Dec 17</p><p>8:00PM-9:00PM</p><p>Masters Of Illusion</p><p>New!</p>"
+             "<p>Saturday Dec 19</p><p>11:00PM-1:00AM</p><p>Late Movie</p>")
+        a = ns.parse_cw_schedule(h)["airings"]
+        self.assertEqual([(x["title"], (x["end"] - x["start"]) / 3600) for x in a],
+                         [("Masters Of Illusion", 1.0), ("Late Movie", 2.0)])
+        self.assertEqual((a[1]["start"] - a[0]["start"]) / 86400, 2 + 3 / 24)  # Dec 17 8PM -> Dec 19 11PM
+
+    def test_window_uses_airings_and_caps_recurring(self):
+        c = {"tz": "America/New_York", "airings": [{"start": 100.0, "end": 200.0, "title": "A",
+             "category": "", "host": "", "desc": ""}]}
+        self.assertEqual(len(ns.schedule_window(c, 150, 400)), 1)
+        self.assertEqual(ns.schedule_window(c, 300, 400), [])
+        import datetime, zoneinfo
+        tz = zoneinfo.ZoneInfo("America/New_York")
+        r = {"tz": "America/New_York", "schedule": [{"title": "X", "category": "", "host": "",
+             "days": None, "start": 360}]}
+        mon = datetime.datetime(2026, 12, 14, tzinfo=tz).timestamp()
+        w = ns.schedule_window(r, mon, mon + 86400)
+        self.assertEqual(w[0]["end"] - w[0]["start"], 3 * 3600)
+
+
+class LastTv(unittest.TestCase):
+    def test_pin(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            old = ns.CONFIG_DIR
+            ns.CONFIG_DIR = d
+            try:
+                self.assertIsNone(ns.load_last_tv())
+                tvs = [{"ip": "1.1.1.1"}, {"ip": "2.2.2.2"}, {"ip": "3.3.3.3"}]
+                self.assertEqual([t["ip"] for t in ns.pin_last_tv(tvs)], ["1.1.1.1", "2.2.2.2", "3.3.3.3"])
+                ns.save_last_tv("3.3.3.3")
+                out = ns.pin_last_tv(tvs)
+                self.assertEqual([t["ip"] for t in out], ["3.3.3.3", "1.1.1.1", "2.2.2.2"])
+                self.assertTrue(out[0]["last"] and not out[1]["last"])
+            finally:
+                ns.CONFIG_DIR = old
+
+
+class Reencode(unittest.TestCase):
+    def test_target_kbps(self):
+        self.assertEqual(ns.target_kbps("#EXT-X-STREAM-INF:BANDWIDTH=750699"), int((750 - 130) * 0.65))
+        self.assertEqual(ns.target_kbps(None), int(700 * 0.65))
+        self.assertEqual(ns.target_kbps("BANDWIDTH=300000"), 250)  # floor
+
+    def test_cmd_copy_and_encode(self):
+        c = ns.build_record_cmd("http://x/i.m3u8", "o.mp4", 60)
+        self.assertEqual(c[c.index("-c:v") + 1], "copy")
+        enc = {"pre": ["-vaapi_device", "/dev/dri/renderD128"], "vf": ["-vf", "format=nv12,hwupload"],
+               "args": ["-c:v", "hevc_vaapi", "-b:v", "{kbps}"]}
+        c = ns.build_record_cmd("http://x/i.m3u8", "o.mp4", 60, enc, 400)
+        self.assertEqual(c[c.index("-b:v") + 1], "400k")
+        self.assertLess(c.index("-vaapi_device"), c.index("-i"))   # device before input
+        self.assertGreater(c.index("-vf"), c.index("-i"))          # filter after input
+        self.assertEqual(c[c.index("-c:a") + 1], "copy")
+        self.assertEqual(c[-1], "o.mp4")
+
+
+
+class Reachable(unittest.TestCase):
+    def _run(self, effect):
+        from unittest import mock
+        with mock.patch.object(ns, "http_get", side_effect=effect):
+            return ns.stream_reachable("http://x/a.m3u8", "http://r/")
+
+    def test_playlist_ok(self):
+        self.assertTrue(self._run(lambda *a, **k: (b"#EXTM3U\n", "")))
+
+    def test_dns_failure(self):
+        import urllib.error
+        self.assertFalse(self._run(urllib.error.URLError("Name or service not known")))
+
+    def test_not_a_playlist(self):
+        self.assertFalse(self._run(lambda *a, **k: (b"<html>", "")))
+
+    def test_forbidden_counts_ok(self):
+        import urllib.error
+        self.assertTrue(self._run(urllib.error.HTTPError("u", 403, "x", {}, None)))
+        self.assertFalse(self._run(urllib.error.HTTPError("u", 404, "x", {}, None)))
+
+class Feeds(unittest.TestCase):
+    chans = [{"slug": "cnn", "name": 'CNN "US"', "supported": True, "logo": "http://l/a.png?x=1&y=2",
+              "tz": "America/New_York", "airings": [
+                  {"start": 1000, "end": 2000, "title": "A & B", "category": "News",
+                   "host": "", "desc": ""}]},
+             {"slug": "dead", "name": "Dead", "supported": False}]
+
+    def test_m3u(self):
+        m = ns.build_m3u(self.chans, "http://h:1")
+        self.assertIn("url-tvg=\"http://h:1/epg.xml\"", m)
+        self.assertIn("http://h:1/live/cnn.m3u8", m)
+        self.assertNotIn("dead", m)
+
+    def test_logo(self):
+        import xml.etree.ElementTree as ET
+        self.assertIn('tvg-logo="http://l/a.png?x=1&y=2"', ns.build_m3u(self.chans, "http://h:1"))
+        x = ET.fromstring(ns.build_xmltv(self.chans, now=1500))
+        self.assertEqual(x.find("channel/icon").get("src"), "http://l/a.png?x=1&y=2")
+
+    def test_m3u_start(self):
+        self.assertIn('tvg-chno="50"', ns.build_m3u(self.chans, "http://h:1", 50))
+
+    def test_xmltv(self):
+        import xml.etree.ElementTree as ET
+        x = ET.fromstring(ns.build_xmltv(self.chans, now=1500, back_h=1, days=1))
+        self.assertEqual([c.get("id") for c in x.findall("channel")], ["cnn"])
+        p = x.find("programme")
+        self.assertEqual(p.find("title").text, "A & B")
+        self.assertEqual(p.get("start"), "19700101001640 +0000")
+
+
+class OpenEpg(unittest.TestCase):
+    def test_parse_and_precedence(self):
+        import gzip, tempfile
+        x = (b'<tv><channel id="A.us"/><programme start="20261217040000 +0000" '
+             b'stop="20261217050000 +0000" channel="A.us"><title>T</title>'
+             b'<desc>D</desc></programme><programme start="20261217040000 +0000" '
+             b'stop="20261217050000 +0000" channel="B.us"><title>X</title></programme></tv>')
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "u.xml.gz")
+            with gzip.open(p, "wb") as f:
+                f.write(x)
+            got = ns.parse_openepg(p, {"A.us"})
+        self.assertEqual(len(got["A.us"]), 1)
+        a = got["A.us"][0]
+        self.assertEqual((a["title"], a["desc"], a["end"] - a["start"]), ("T", "D", 3600))
+        c = {"epg_airings": [a], "schedule": []}
+        self.assertTrue(ns.has_schedule(c))
+        self.assertEqual(len(ns.schedule_window(c, a["start"] - 10, a["end"] + 10)), 1)
+        c["airings"] = [dict(a, title="official")]
+        self.assertEqual(ns.schedule_window(c, a["start"] - 10, a["end"] + 10)[0]["title"], "official")
+
+
+if __name__ == "__main__":
+    unittest.main()
