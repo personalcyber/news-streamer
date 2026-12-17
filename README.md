@@ -1,4 +1,4 @@
-# news-streamer
+# Live News Streamer
 
 Cast live news channels from livenewsmag.com to a Google TV / Chromecast, browse a TV guide, record shows, and serve the channels to Plex or Channels DVR. Single file, Python 3 stdlib only. No install.
 
