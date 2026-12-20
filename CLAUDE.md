@@ -33,6 +33,7 @@ The whole UI is one string, `INDEX_HTML`, with its CSS and JavaScript inline in 
 
 - Every state-changing POST must pass `_same_origin_json` (JSON content type, and an `Origin` that matches `Host`). CORS headers are allowed only on `/s/*` and `/rec/*`, because the TV's receiver needs them there. Never add them to `/api/*`.
 - Every request passes `host_allowed` (DNS rebinding defence): IP literals, localhost and plain LAN names only, plus `NEWS_STREAMER_ALLOWED_HOSTS` and `NEWS_STREAMER_HOST`. A new public hostname for the server needs one of those variables.
+- POSTs also refuse a `Sec-Fetch-Site` of cross-site or same-site, bodies over `MAX_BODY`, and any `tv` the server has not discovered or been given (`App.known_tv`); the CLI's `--tv <ip>` is unrestricted. HTML responses carry `PAGE_CSP`, so the inline script and style are the only code the page may run: do not add external scripts or inline event attributes. Stream sessions are capped at `MAX_SESSIONS`.
 - `http_get` goes through `_OPENER`, which follows redirects only to http(s) and never from a public host to a private one. Upstream stream fetches use `public_only=True` (`_PUBLIC_OPENER`): its connection classes resolve the host once, keep only global addresses and connect to that checked address, on every redirect hop, so the proxy cannot be pointed at the LAN and DNS rebinding cannot swap the address after the check. Keep `_proxy` on `public_only=True`.
 
 ## Gotchas
