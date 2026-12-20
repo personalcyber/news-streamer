@@ -445,5 +445,92 @@ class Pinned(unittest.TestCase):
         self.assertEqual(calls, [("93.184.216.34", 80)])
 
 
+class WebHardening(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        os.environ["NEWS_STREAMER_NO_MDNS"] = "1"
+        cls.app = ns.App(0)
+        cls.app.channels = [{"slug": "abc-news", "name": "ABC News", "url": "http://x/", "supported": True}]
+        cls.srv = ns.http.server.ThreadingHTTPServer(("127.0.0.1", 0), ns.make_handler(cls.app))
+        cls.port = cls.srv.server_port
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def req(self, method, path, body=None, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        h = {"Content-Type": "application/json"} if method == "POST" else {}
+        h.update(headers or {})
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, r, data
+
+    def test_page_headers(self):
+        code, r, _ = self.req("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy"))
+        self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r.getheader("Referrer-Policy"), "no-referrer")
+
+    def test_api_has_no_cors(self):
+        _, r, _ = self.req("GET", "/api/guide")
+        self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+
+    def test_cross_site_post_refused(self):
+        for h in ({"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"},
+                  {"Origin": "http://evil.example"}):
+            code, _, _ = self.req("POST", "/api/stop", b'{"tv":"192.168.1.9"}', h)
+            self.assertEqual(code, 403, h)
+        code, _, _ = self.req("POST", "/api/stop", b"{}", {"Content-Type": "text/plain"})
+        self.assertEqual(code, 403)
+
+    def test_body_limits(self):
+        code, _, _ = self.req("POST", "/api/stop", b"x" * (ns.MAX_BODY + 1))
+        self.assertEqual(code, 413)
+        code, _, _ = self.req("POST", "/api/stop", b"[1]")
+        self.assertEqual(code, 400)
+        code, _, _ = self.req("POST", "/api/cast", b"{}")  # missing keys
+        self.assertEqual(code, 400)
+
+    def test_only_known_tvs(self):
+        for path, body in (("/api/cast", b'{"tv":"192.168.77.77","channel":"abc"}'),
+                           ("/api/stop", b'{"tv":"169.254.169.254"}')):
+            code, _, data = self.req("POST", path, body)
+            self.assertEqual(code, 400, path)
+            self.assertIn(b"unknown TV", data)
+
+    def test_unknown_channel(self):
+        with self.assertRaises(ns.ChannelNotFound):
+            ns.match_channel(self.app.channels, "nope")
+        code, _, _ = self.req("GET", "/live/nope.m3u8")
+        self.assertEqual(code, 404)
+
+    def test_manual_tv_must_be_private(self):
+        for bad in ("8.8.8.8", "127.0.0.1"):
+            with self.assertRaises(ValueError, msg=bad):
+                ns.add_manual_tv(bad)
+
+    def test_session_cap(self):
+        ss = ns.Sessions()
+        old = ns.resolve_stream
+        ns.resolve_stream = lambda url: ("http://u/", "http://r/")
+        try:
+            first = ss.create("p")
+            for _ in range(ns.MAX_SESSIONS):
+                ss.create("p")
+        finally:
+            ns.resolve_stream = old
+        self.assertEqual(len(ss.data), ns.MAX_SESSIONS)
+        self.assertIsNone(ss.get(first))
+
+
 if __name__ == "__main__":
     unittest.main()

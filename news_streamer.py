@@ -755,6 +755,10 @@ def probe_channels(chans):
         return list(ex.map(one, chans))
 
 
+class ChannelNotFound(ValueError):
+    pass
+
+
 def match_channel(chans, query):
     q = re.sub(r"[^a-z0-9]", "", query.lower())
     exact = [c for c in chans if q in (re.sub(r"[^a-z0-9]", "", c["slug"].lower()),
@@ -765,10 +769,13 @@ def match_channel(chans, query):
             or q in re.sub(r"[^a-z0-9]", "", c["name"].lower())]
     if len(part) >= 1:
         return part[0]
-    raise SystemExit(f"no channel matches '{query}' (try: channels)")
+    raise ChannelNotFound(f"no channel matches '{query}' (try: channels)")
 
 
 # -------------------------------------------------------------------- proxy
+MAX_SESSIONS = 64  # a session is a few hundred bytes, but each one invites upstream fetches
+
+
 class Sessions:
     """Stream sessions served by the proxy: sid -> page url + current upstream."""
     def __init__(self):
@@ -781,6 +788,9 @@ class Sessions:
         if not found:
             raise RuntimeError("no direct HLS stream on that page (iframe-only channel)")
         with self.lock:
+            if len(self.data) >= MAX_SESSIONS:  # drop the oldest; dicts keep insertion order
+                for old in list(self.data)[:len(self.data) - MAX_SESSIONS + 1]:
+                    del self.data[old]
             sid = secrets.token_urlsafe(9)
             self.data[sid] = {"page": page_url, "root": found[0], "ref": found[1]}
         return sid
@@ -1154,6 +1164,8 @@ def add_manual_tv(ip):
     ip = (ip or "").strip()
     if not IPV4.fullmatch(ip) or any(int(x) > 255 for x in ip.split(".")):
         raise ValueError("enter an IPv4 address like 192.168.1.20")
+    if not ipaddress.ip_address(ip).is_private or ipaddress.ip_address(ip).is_loopback:
+        raise ValueError("a TV must be on your local network (a private address)")
     ips = _saved_tv_ips()
     if ip not in ips:
         os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -2292,7 +2304,7 @@ class DVR:
                 if (r["slug"] == chan["slug"] and r["state"] in ACTIVE
                         and abs(r["start"] - start) < 60):
                     return r
-            rec = {"id": uuid.uuid4().hex[:8], "slug": chan["slug"],
+            rec = {"id": uuid.uuid4().hex[:16], "slug": chan["slug"],
                    "channel": chan["name"], "title": title, "start": start,
                    "end": end, "state": "scheduled", "file": None, "error": "",
                    "size": 0}
@@ -2504,6 +2516,7 @@ class App:
         self.port = port
         self.sessions = Sessions()
         self.casts = {}  # tv ip -> CastClient
+        self.seen_tvs = set()  # IPs discovery has found; web requests may only drive these
         self.channels = None
         self.dvr = None
         self.live = {}  # slug -> (sid, created); reused by /live/<slug>.m3u8
@@ -2551,6 +2564,18 @@ class App:
         ip = s.getsockname()[0]
         s.close()
         return ip
+
+    def known_tv(self, tv_ip):
+        """For web requests: only a TV this server found or was told about may be
+        driven, or the Cast client would connect to any address a request names.
+        (The CLI passes --tv straight through; that is the user's own shell.)"""
+        tv_ip = str(tv_ip)
+        if tv_ip in set(manual_tv_ips()) | self.seen_tvs:
+            return tv_ip
+        self.seen_tvs |= {t["ip"] for t in discover_tvs()}  # may have appeared since
+        if tv_ip not in self.seen_tvs:
+            raise ValueError("unknown TV: " + tv_ip[:64])
+        return tv_ip
 
     def cast(self, tv_ip, channel):
         chan = match_channel(self.chans(), channel)
@@ -2602,9 +2627,18 @@ class App:
             cc.close()
 
 
+MAX_BODY = 64 * 1024  # API bodies are a few dozen bytes
+# The page is one inline script and stylesheet; it loads logos from anywhere (scraped
+# favicons) and nothing else, and may not be framed (clickjacking the Cast/Delete buttons).
+PAGE_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "img-src * data:; connect-src 'self'; form-action 'none'; base-uri 'none'; "
+            "frame-ancestors 'none'")
+
+
 def make_handler(app):
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30  # a stalled client must not hold a thread forever
 
         def log_message(self, *a):
             pass
@@ -2617,6 +2651,11 @@ def make_handler(app):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if ctype.startswith("text/html"):
+                self.send_header("Content-Security-Policy", PAGE_CSP)
+                self.send_header("X-Frame-Options", "DENY")
             if cors:  # the TV's receiver needs it on streams only
                 self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
@@ -2683,6 +2722,8 @@ def make_handler(app):
                     self._send(404, {"error": "not found"})
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except ChannelNotFound as e:
+                self._send(404, {"error": str(e)})
             except Exception as e:
                 try:
                     self._send(502, {"error": str(e)})
@@ -2693,6 +2734,8 @@ def make_handler(app):
             """Block cross-site POSTs: need a JSON body and, from a browser, our own Origin."""
             if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                 return False
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                return False  # the browser says another site (or just another origin) sent this
             origin = self.headers.get("Origin")
             return not origin or urllib.parse.urlparse(origin).netloc == self.headers.get("Host")
 
@@ -2703,23 +2746,28 @@ def make_handler(app):
                 if not self._same_origin_json():
                     return self._send(403, {"error": "cross-site or non-JSON request refused"})
                 n = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= n <= MAX_BODY:
+                    self.close_connection = True
+                    return self._send(413, {"error": "request body too large"})
                 body = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("expected a JSON object")
                 if self.path in ("/api/tvs/add", "/api/tvs/remove"):
                     (add_manual_tv if self.path.endswith("add") else remove_manual_tv)(body.get("ip"))
                     self._send(200, {"ok": True})
                 elif self.path == "/api/cast":
-                    name, url = app.cast(body["tv"], body["channel"])
+                    name, url = app.cast(app.known_tv(body["tv"]), body["channel"])
                     self._send(200, {"ok": True, "name": name, "url": url})
                 elif self.path == "/api/stop":
-                    self._send(200, {"ok": True, "stopped": app.stop(body["tv"])})
+                    self._send(200, {"ok": True, "stopped": app.stop(app.known_tv(body["tv"]))})
                 elif self.path.startswith("/api/record") or self.path == "/api/play":
                     if app.dvr is None:
                         raise ValueError("recording is only available with: serve")
                     self._dvr_post(body)
                 else:
                     self._send(404, {"error": "not found"})
-            except ValueError as e:
-                self._send(400, {"error": str(e)})
+            except (ValueError, KeyError, TypeError) as e:  # bad or incomplete request body
+                self._send(400, {"error": str(e) or "bad request"})
             except Exception as e:
                 self._send(500, {"error": str(e)})
 
@@ -2736,7 +2784,7 @@ def make_handler(app):
                 app.dvr.delete(body["id"])
                 self._send(200, {"ok": True})
             elif self.path == "/api/play":
-                app.play_recording(body["tv"], body["id"])
+                app.play_recording(app.known_tv(body["tv"]), body["id"])
                 self._send(200, {"ok": True})
             else:
                 self._send(404, {"error": "not found"})
@@ -2882,7 +2930,10 @@ def main(argv=None):
             firewall_hint(a.port)
         else:
             tv = pick_tv(a.tv)
-            name, url = app.cast(tv["ip"], a.channel)
+            try:
+                name, url = app.cast(tv["ip"], a.channel)
+            except ChannelNotFound as e:
+                sys.exit(str(e))
             print(f"Casting {name} to {tv['name']}\n  {url}\nCtrl-C stops.")
             firewall_hint(a.port)
         signal.signal(signal.SIGTERM, signal.default_int_handler)  # kill = Ctrl-C
